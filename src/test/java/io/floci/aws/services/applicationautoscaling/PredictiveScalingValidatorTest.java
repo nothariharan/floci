@@ -90,6 +90,7 @@ class PredictiveScalingValidatorTest {
 
     private void validate(String config) {
         PredictiveScalingValidator.validate(ScalingConfigurationParser.parsePredictiveScaling(
-                mapper.readTree(config.replace('\'', '"')), mapper));
+                mapper.readTree(config.replace('\'', '"')), mapper),
+                PredictiveScalingValidator.Api.APPLICATION_AUTO_SCALING);
     }
 }
