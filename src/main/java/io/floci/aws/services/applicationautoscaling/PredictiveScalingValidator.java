@@ -24,44 +24,63 @@ import java.util.stream.Stream;
  * Checks a predictive scaling configuration: first the constraints its API model declares, answered together, then
  * the rules the API reference states in prose. AWS does not publish the messages of the second group.
  */
-final class PredictiveScalingValidator {
+public final class PredictiveScalingValidator {
 
-    private static final String ROOT = "predictiveScalingPolicyConfiguration";
     private static final String INCREASE_MAX_CAPACITY = "IncreaseMaxCapacity";
     private static final List<String> MODES = List.of("ForecastOnly", "ForecastAndScale");
     private static final List<String> BREACH_BEHAVIORS = List.of("HonorMaxCapacity", INCREASE_MAX_CAPACITY);
-    private static final Set<String> PREDEFINED_METRICS = Set.of(
-            "ECSServiceAverageCPUUtilization", "ECSServiceAverageMemoryUtilization",
-            "ECSServiceCPUUtilization", "ECSServiceMemoryUtilization",
-            "ECSServiceTotalCPUUtilization", "ECSServiceTotalMemoryUtilization",
-            "ALBRequestCount", "ALBRequestCountPerTarget", "TotalALBRequestCount");
     private static final Pattern QUERY_ID = Pattern.compile("[a-z][A-Za-z0-9_]*");
 
-    private final List<String> violations = new ArrayList<>();
+    /** The API a configuration is sent to: what it calls the configuration and its refusals, and its metric types. */
+    public enum Api {
+        APPLICATION_AUTO_SCALING("predictiveScalingPolicyConfiguration", "ValidationException", Set.of(
+                "ECSServiceAverageCPUUtilization", "ECSServiceAverageMemoryUtilization",
+                "ECSServiceCPUUtilization", "ECSServiceMemoryUtilization",
+                "ECSServiceTotalCPUUtilization", "ECSServiceTotalMemoryUtilization",
+                "ALBRequestCount", "ALBRequestCountPerTarget", "TotalALBRequestCount")),
+        EC2_AUTO_SCALING("predictiveScalingConfiguration", "ValidationError", Set.of(
+                "ASGCPUUtilization", "ASGNetworkIn", "ASGNetworkOut", "ALBRequestCount",
+                "ASGAverageCPUUtilization", "ASGAverageNetworkIn", "ASGAverageNetworkOut", "ALBRequestCountPerTarget",
+                "ASGTotalCPUUtilization", "ASGTotalNetworkIn", "ASGTotalNetworkOut", "ALBTargetGroupRequestCount"));
 
-    private PredictiveScalingValidator() {
+        private final String root;
+        private final String errorCode;
+        private final Set<String> predefinedMetrics;
+
+        Api(String root, String errorCode, Set<String> predefinedMetrics) {
+            this.root = root;
+            this.errorCode = errorCode;
+            this.predefinedMetrics = predefinedMetrics;
+        }
     }
 
-    static void validate(PredictiveScalingConfiguration config) {
-        PredictiveScalingValidator validator = new PredictiveScalingValidator();
+    private final Api api;
+    private final List<String> violations = new ArrayList<>();
+
+    private PredictiveScalingValidator(Api api) {
+        this.api = api;
+    }
+
+    public static void validate(PredictiveScalingConfiguration config, Api api) {
+        PredictiveScalingValidator validator = new PredictiveScalingValidator(api);
         validator.checkModel(config);
         if (!validator.violations.isEmpty()) {
-            throw SmithyValidationErrors.validationException(validator.violations);
+            throw validator.invalid(SmithyValidationErrors.message(validator.violations));
         }
-        checkRules(config);
+        validator.checkRules(config);
     }
 
     private void checkModel(PredictiveScalingConfiguration config) {
-        each(ROOT + ".metricSpecifications", config.metricSpecifications(), true, this::checkSpecification);
+        each(api.root + ".metricSpecifications", config.metricSpecifications(), true, this::checkSpecification);
         if (config.mode() != null && !MODES.contains(config.mode())) {
-            add(SmithyValidationErrors.notInEnum(config.mode(), ROOT + ".mode", MODES));
+            add(SmithyValidationErrors.notInEnum(config.mode(), api.root + ".mode", MODES));
         }
-        range(ROOT + ".schedulingBufferTime", config.schedulingBufferTime(), 3600);
+        range(api.root + ".schedulingBufferTime", config.schedulingBufferTime(), 3600);
         String behavior = config.maxCapacityBreachBehavior();
         if (behavior != null && !BREACH_BEHAVIORS.contains(behavior)) {
-            add(SmithyValidationErrors.notInEnum(behavior, ROOT + ".maxCapacityBreachBehavior", BREACH_BEHAVIORS));
+            add(SmithyValidationErrors.notInEnum(behavior, api.root + ".maxCapacityBreachBehavior", BREACH_BEHAVIORS));
         }
-        range(ROOT + ".maxCapacityBuffer", config.maxCapacityBuffer(), 100);
+        range(api.root + ".maxCapacityBuffer", config.maxCapacityBuffer(), 100);
     }
 
     private void checkSpecification(String path, MetricSpecification spec) {
@@ -152,7 +171,7 @@ final class PredictiveScalingValidator {
         }
     }
 
-    private static void checkRules(PredictiveScalingConfiguration config) {
+    private void checkRules(PredictiveScalingConfiguration config) {
         if (config.metricSpecifications().size() != 1) {
             throw invalid("A predictive scaling policy must have exactly one metric specification.");
         }
@@ -170,7 +189,7 @@ final class PredictiveScalingValidator {
         }
     }
 
-    private static void checkMetrics(MetricSpecification spec) {
+    private void checkMetrics(MetricSpecification spec) {
         long scaling = count(spec.predefinedScalingMetricSpecification(), spec.customizedScalingMetricSpecification());
         long load = count(spec.predefinedLoadMetricSpecification(), spec.customizedLoadMetricSpecification());
         boolean pair = spec.predefinedMetricPairSpecification() != null;
@@ -181,7 +200,7 @@ final class PredictiveScalingValidator {
                         spec.predefinedLoadMetricSpecification())
                 .filter(Objects::nonNull)
                 .map(PredefinedMetric::predefinedMetricType)
-                .filter(type -> !PREDEFINED_METRICS.contains(type))
+                .filter(type -> !api.predefinedMetrics.contains(type))
                 .findFirst()
                 .ifPresent(type -> {
                     throw invalid("Unsupported predefined metric type for predictive scaling: " + type);
@@ -193,7 +212,7 @@ final class PredictiveScalingValidator {
     }
 
     /** Checks the queries of one metric. AWS's own example gives a query of two metrics the same ID. */
-    private static void checkQueries(List<MetricDataQuery> queries) {
+    private void checkQueries(List<MetricDataQuery> queries) {
         if (queries.isEmpty()) {
             throw invalid("MetricDataQueries must have at least one metric data query.");
         }
@@ -221,7 +240,7 @@ final class PredictiveScalingValidator {
         return Stream.of(specifications).filter(Objects::nonNull).count();
     }
 
-    private static AwsException invalid(String message) {
-        return new AwsException("ValidationException", message, 400);
+    private AwsException invalid(String message) {
+        return new AwsException(api.errorCode, message, 400);
     }
 }
